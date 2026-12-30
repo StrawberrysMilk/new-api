@@ -43,6 +43,30 @@ This is an AI API gateway/proxy built with Go. It aggregates 40+ upstream AI pro
 
 ## Rules
 
+### 草莓站分支单向同步（P0，强制）
+
+执行同步、合并或部署前，必须阅读并遵循[分支同步规则](.agents/rules/branch-sync.md)。
+
+官方 `upstream/main` → 本仓库 `origin/main` → 本地 `main` → `custom/main`（保留下列三个核心功能）→ 服务器部署。
+
+- 用户手动同步 Fork 后，仅以快进方式更新本地 `main`。核实三者提交号相同、文件差异为零后，才能将本次更新合入自定义分支。
+- 自定义代码、本文件的自定义规则及分支同步文档仅在 `custom/main` 及其工作分支维护。禁止向本地或远程 `main` 反向合并、拣选或直接提交自定义改动。
+
+### 草莓站部署分支 `custom/main` 合并规则（P0，强制）
+
+每次用户手动同步上游到 `main` 后，将 `main` 合入 `custom/main` 或其候选分支时，必须保留以下三项功能及本节规则。即使 Git 自动合并成功，也要逐项验收。
+
+1. **API 密钥批量切换分组**。保留密钥页 GPT、Claude、国模三个入口及 `PUT /api/token/batch/group`。分别用名称含 `-GPT`、`-Claude`、`-国模` 的密钥验证切换。核对返回数量和刷新后的分组，确认仅当前用户匹配的密钥发生变化，其他用户和未匹配密钥不受影响。
+2. **API 密钥每日消费限额**。保留创建、编辑、回显及 `daily_quota_limit` 持久化，0 表示不限额。按密钥及服务器本地自然日独立计量。验证并发预扣、超限拒绝且余额无损、实际费用结算、跨日任务退款计回原日，以及重启后当日用量和次日额度。保留已有数据、数据库迁移和流式请求的超限提示。
+3. **媒体工作台集成**。保留 `MEDIA_WORKBENCH_ENABLED`、回调地址和客户端密钥配置。验证关闭时隐藏入口并拒绝授权，开启时可从侧栏进入 `/media-workbench`，完成授权、回调换取凭据、获取用户上下文、密钥及可用模型。保留 `/api/media-workbench/*` 接口的用户隔离和授权校验。
+
+**合并与验收流程**
+
+- 合并前核对工作区、当前分支、`origin/custom/main` 和已同步的 `main`，记录部署分支合并前及本次来源的提交号。本地 `custom/main` 若已分叉，先核对独有提交，从最新部署基线创建候选分支，保留本地工作。以本次合并前的部署版本为准，`840762423` 仅供追溯三项功能。
+- 合并时逐项适配上游改动，禁止整文件选用一侧覆盖另一侧的功能。合并后对照合并前提交审查差异，检查前端入口、路由、接口、计费调用链、配置、翻译、测试和本节规则。上游重构时将等价行为和回归测试迁移到新入口。
+- 在仓库根目录运行 `go test -count=1 ./controller ./model ./middleware ./service ./relay/helper`。在 `web/` 运行 `bun run test src/features/keys src/features/media-workbench src/features/playground` 和 `bun run build`。核对测试实际覆盖的行为，在隔离环境用测试账号补验未覆盖的场景。若发现回归，补充对应测试、修复并复验。
+- 更新 `custom/main` 或部署前，逐项报告三项功能的验证方式、结果及未验证项。任一项失败或缺少验证，暂停发布并说明阻塞原因。禁止通过删除测试、弱化断言或禁用功能来通过验收。
+
 ### Common Code Quality
 
 - New code should stay direct and readable. Prefer early returns, clear branches, and well-named local variables to deep nesting or layered control flow.
