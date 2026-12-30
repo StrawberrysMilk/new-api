@@ -5,15 +5,16 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/MoeForge/moego/regexp"
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/match"
 	kitreasoning "github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/samber/lo"
@@ -21,23 +22,8 @@ import (
 
 var negativeIndexRegexp = regexp.MustCompile(`\.(-\d+)`)
 
-// Param override rules are re-parsed for every request, so compiled patterns are
-// shared by pattern text instead of being stored on the parsed operations.
-var paramOverrideRegexCache sync.Map // map[string]*regexp.Regexp
-
-func getParamOverrideRegex(pattern string) (*regexp.Regexp, error) {
-	if cached, ok := paramOverrideRegexCache.Load(pattern); ok {
-		return cached.(*regexp.Regexp), nil
-	}
-	compiled, err := regexp.Compile(pattern)
-	if err != nil {
-		return nil, err
-	}
-	actual, _ := paramOverrideRegexCache.LoadOrStore(pattern, compiled)
-	return actual.(*regexp.Regexp), nil
-}
-
 const (
+	paramOverrideClaudeCacheKey        = "claude_prompt_cache_key"
 	paramOverrideContextRequestHeaders = "request_headers"
 	paramOverrideContextHeaderOverride = "header_override"
 	paramOverrideContextAuditRecorder  = "__param_override_audit_recorder"
@@ -106,6 +92,21 @@ func (e *ParamOverrideReturnError) Error() string {
 	}
 	return e.Message
 }
+
+// ParamOverrideRequestValueError reports a valid condition that could not be
+// evaluated because the request carried a value of another type than the rule
+// compares against, for example a string temperature in a numeric gt rule.
+// The request triggered it, so callers report a 400 instead of a channel error.
+type ParamOverrideRequestValueError struct {
+	Path string
+	Err  error
+}
+
+func (e *ParamOverrideRequestValueError) Error() string {
+	return fmt.Sprintf("comparison failed for path %s: %v", e.Path, e.Err)
+}
+
+func (e *ParamOverrideRequestValueError) Unwrap() error { return e.Err }
 
 func AsParamOverrideReturnError(err error) (*ParamOverrideReturnError, bool) {
 	if err == nil {
@@ -217,6 +218,7 @@ func ApplyParamOverrideWithRelayInfo(jsonData []byte, info *RelayInfo) ([]byte, 
 		return nil, err
 	}
 	syncReasoningEffortAfterParamOverride(info, jsonData, result)
+	markRequestPluginOverrides(info, jsonData, result)
 	syncRuntimeHeaderOverrideFromContext(info, overrideCtx)
 	if info != nil {
 		if recorder != nil {
@@ -232,8 +234,8 @@ func syncReasoningEffortAfterParamOverride(info *RelayInfo, before, after []byte
 	if info == nil {
 		return
 	}
-	_, existedBefore := extractReasoningEffortFromJSON(info.GetFinalRequestRelayFormat(), before)
-	effort, existsAfter := extractReasoningEffortFromJSON(info.GetFinalRequestRelayFormat(), after)
+	_, existedBefore := ReasoningEffortFromJSON(info.GetFinalRequestRelayFormat(), before)
+	effort, existsAfter := ReasoningEffortFromJSON(info.GetFinalRequestRelayFormat(), after)
 	if existsAfter {
 		info.SetReasoningEffort(effort)
 		return
@@ -243,7 +245,9 @@ func syncReasoningEffortAfterParamOverride(info *RelayInfo, before, after []byte
 	}
 }
 
-func extractReasoningEffortFromJSON(format types.RelayFormat, data []byte) (string, bool) {
+// ReasoningEffortFromJSON reads the reasoning effort a JSON body of format
+// sets, and whether the body holds a reasoning control at all.
+func ReasoningEffortFromJSON(format types.RelayFormat, data []byte) (string, bool) {
 	switch format {
 	case types.RelayFormatOpenAI:
 		if effort, exists := firstStringValue(data, "reasoning_effort"); exists && effort != "" {
@@ -687,6 +691,11 @@ func checkSingleCondition(doc *ojson.Doc, contextJSON string, condition *Conditi
 
 	result, err := condition.compareGjsonValues(value, targetValue)
 	if err != nil {
+		var valueErr *ParamOverrideRequestValueError
+		if errors.As(err, &valueErr) {
+			valueErr.Path = condition.Path
+			return false, valueErr
+		}
 		return false, fmt.Errorf("comparison failed for path %s: %v", condition.Path, err)
 	}
 
@@ -732,17 +741,13 @@ func (condition *ConditionOperation) compareGjsonValues(jsonValue, targetValue o
 	switch mode {
 	case "full":
 		return compareEqual(jsonValue, targetValue)
-	case "prefix":
-		return strings.HasPrefix(jsonValue.String(), targetValue.String()), nil
-	case "suffix":
-		return strings.HasSuffix(jsonValue.String(), targetValue.String()), nil
-	case "contains":
-		return strings.Contains(jsonValue.String(), targetValue.String()), nil
+	case "prefix", "suffix", "contains":
+		return match.Mode(mode).Match(jsonValue.String(), targetValue.String()), nil
 	case "regex":
 		if targetValue.Type != ojson.String {
 			return false, fmt.Errorf("regex pattern must be a string")
 		}
-		re, err := getParamOverrideRegex(targetValue.String())
+		re, err := match.CompileRegex(targetValue.String())
 		if err != nil {
 			return false, fmt.Errorf("invalid regex pattern: %w", err)
 		}
@@ -774,7 +779,7 @@ func compareEqual(jsonValue, targetValue ojson.Result) (bool, error) {
 
 	// 如果类型不同，报错
 	if jsonValue.Type != targetValue.Type {
-		return false, fmt.Errorf("compare for different types, got %v and %v", jsonValue.Type, targetValue.Type)
+		return false, &ParamOverrideRequestValueError{Err: fmt.Errorf("compare for different types, got %v and %v", jsonValue.Type, targetValue.Type)}
 	}
 
 	switch jsonValue.Type {
@@ -790,9 +795,13 @@ func compareEqual(jsonValue, targetValue ojson.Result) (bool, error) {
 }
 
 func compareNumeric(jsonValue, targetValue ojson.Result, operator string) (bool, error) {
-	// 只有数字类型才支持数值比较
-	if jsonValue.Type != ojson.Number || targetValue.Type != ojson.Number {
+	// 只有数字类型才支持数值比较。规则值不是数字是配置错误，
+	// 请求值不是数字是请求错误。
+	if targetValue.Type != ojson.Number {
 		return false, fmt.Errorf("numeric comparison requires both values to be numbers, got %v and %v", jsonValue.Type, targetValue.Type)
+	}
+	if jsonValue.Type != ojson.Number {
+		return false, &ParamOverrideRequestValueError{Err: fmt.Errorf("numeric comparison requires both values to be numbers, got %v and %v", jsonValue.Type, targetValue.Type)}
 	}
 
 	jsonNum := jsonValue.Num
@@ -1524,6 +1533,12 @@ func parseSyncTarget(spec string) (syncTarget, error) {
 	}
 
 	switch kind {
+	case "context":
+		// Do not make arbitrary request context available to sync_fields.
+		if key != paramOverrideClaudeCacheKey {
+			return syncTarget{}, fmt.Errorf("unsupported sync_fields context source: %s", key)
+		}
+		return syncTarget{kind: kind, key: key}, nil
 	case "json", "body":
 		return syncTarget{
 			kind: "json",
@@ -1541,6 +1556,9 @@ func parseSyncTarget(spec string) (syncTarget, error) {
 
 func readSyncTargetValue(doc *ojson.Doc, context map[string]any, target syncTarget) (any, bool, error) {
 	switch target.kind {
+	case "context":
+		v, _ := context[target.key].(string)
+		return v, v != "", nil
 	case "json":
 		path := processNegativeIndex(doc, target.key)
 		value := doc.Get(path)
@@ -1587,6 +1605,10 @@ func syncFieldsBetweenTargets(doc *ojson.Doc, context map[string]any, fromSpec s
 		return err
 	}
 
+	if toTarget.kind == "context" || (fromTarget.kind == "context" && (toTarget.kind != "json" || toTarget.key != "prompt_cache_key")) {
+		return fmt.Errorf("the Claude cache key can only fill json:prompt_cache_key")
+	}
+
 	fromValue, fromExists, err := readSyncTargetValue(doc, context, fromTarget)
 	if err != nil {
 		return err
@@ -1600,7 +1622,7 @@ func syncFieldsBetweenTargets(doc *ojson.Doc, context map[string]any, fromSpec s
 	if fromExists && !toExists {
 		return writeSyncTargetValue(doc, context, toTarget, fromValue)
 	}
-	if toExists && !fromExists {
+	if toExists && !fromExists && fromTarget.kind != "context" {
 		return writeSyncTargetValue(doc, context, fromTarget, toValue)
 	}
 	return nil
@@ -1912,7 +1934,7 @@ func regexReplaceStringValue(doc *ojson.Doc, path, pattern, replacement string) 
 	if pattern == "" {
 		return fmt.Errorf("regex pattern is required")
 	}
-	re, err := getParamOverrideRegex(pattern)
+	re, err := match.CompileRegex(pattern)
 	if err != nil {
 		return err
 	}
@@ -2205,7 +2227,17 @@ func BuildParamOverrideContext(info *RelayInfo) map[string]any {
 		}
 	}
 
-	ctx[paramOverrideContextRequestHeaders] = buildRequestHeadersContext(info.RequestHeaders)
+	headers := buildRequestHeadersContext(info.RequestHeaders)
+	ctx[paramOverrideContextRequestHeaders] = headers
+	if req, ok := info.Request.(*dto.ClaudeRequest); ok && req != nil {
+		switch info.GetFinalRequestRelayFormat() {
+		case types.RelayFormatOpenAI, types.RelayFormatOpenAIResponses:
+			session, _ := headers["x-claude-code-session-id"].(string)
+			if key := claudePromptCacheKey(req, info.UserId, session); key != "" {
+				ctx[paramOverrideClaudeCacheKey] = key
+			}
+		}
+	}
 
 	headerOverrideSource := GetEffectiveHeaderOverride(info)
 	ctx[paramOverrideContextHeaderOverride] = sanitizeHeaderOverrideMap(headerOverrideSource)
@@ -2238,4 +2270,37 @@ func BuildParamOverrideContext(info *RelayInfo) map[string]any {
 
 	ctx["is_channel_test"] = info.IsChannelTest
 	return ctx
+}
+
+// claudePromptCacheKey supplies the read-only sync_fields source for Messages
+// converted to Chat or Responses. An explicit key is an opaque routing hint
+// chosen by the caller, just as on native Chat and Responses requests.
+// Only fallback identifiers are scoped to the gateway user and hashed.
+func claudePromptCacheKey(req *dto.ClaudeRequest, userID int, session string) string {
+	if req.PromptCacheKey != nil && strings.TrimSpace(*req.PromptCacheKey) != "" {
+		return *req.PromptCacheKey
+	}
+	kind, value := "session", session
+	if value == "" {
+		var meta dto.ClaudeMetadata
+		if len(req.Metadata) == 0 || common.Unmarshal(req.Metadata, &meta) != nil {
+			return ""
+		}
+		value = strings.TrimSpace(meta.UserId)
+		if strings.HasPrefix(value, "{") {
+			var nested struct {
+				Session string `json:"session_id"`
+			}
+			if common.UnmarshalJsonStr(value, &nested) != nil {
+				return ""
+			}
+			value = strings.TrimSpace(nested.Session)
+		} else {
+			kind = "user"
+		}
+	}
+	if value == "" {
+		return ""
+	}
+	return fmt.Sprintf("%x", common.Sha256Raw([]byte(fmt.Sprintf("claude:%d:%s:%s", userID, kind, value))))
 }

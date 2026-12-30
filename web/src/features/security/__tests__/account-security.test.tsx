@@ -78,7 +78,7 @@ it('requires verification after username confirmation and cancels without deleti
       },
     },
   })
-  const remove = vi.spyOn(api, 'delete').mockResolvedValue({
+  const remove = vi.spyOn(api, 'post').mockResolvedValue({
     data: { success: true, data: {} },
   })
   const user = userEvent.setup()
@@ -136,6 +136,9 @@ it.each(['2fa', 'passkey'])(
       },
     })
     const post = vi.spyOn(api, 'post').mockImplementation(async (url) => {
+      if (url === '/api/user/self/close') {
+        return { data: { success: true, data: {} } }
+      }
       if (url === '/api/user/passkey/verify/begin') {
         return {
           data: {
@@ -159,9 +162,6 @@ it.each(['2fa', 'passkey'])(
         },
       }
     })
-    const remove = vi
-      .spyOn(api, 'delete')
-      .mockResolvedValue({ data: { success: true, data: {} } })
     const close = vi.fn()
     const user = userEvent.setup()
     render(
@@ -184,19 +184,24 @@ it.each(['2fa', 'passkey'])(
         '123456'
       )
     }
-    expect(remove).not.toHaveBeenCalled()
+    expect(post).not.toHaveBeenCalled()
     await user.click(screen.getByRole('button', { name: 'Verify' }))
     await waitFor(() =>
       expect(navigate).toHaveBeenCalledWith({ to: '/sign-in' })
     )
-    expect(remove).toHaveBeenCalledExactlyOnceWith(
-      '/api/user/self',
-      expect.objectContaining({
-        headers: { 'X-Security-Proof': 'delete-proof' },
-        singleUseAuthorization: true,
-        signal: expect.any(AbortSignal),
-      })
-    )
+    expect(
+      post.mock.calls.filter(([url]) => url === '/api/user/self/close')
+    ).toEqual([
+      [
+        '/api/user/self/close',
+        undefined,
+        expect.objectContaining({
+          headers: { 'X-Security-Proof': 'delete-proof' },
+          singleUseAuthorization: true,
+          signal: expect.any(AbortSignal),
+        }),
+      ],
+    ])
     expect(close).toHaveBeenCalledWith(false)
     expect(useAuthStore.getState().auth.user).toBeNull()
     expect(post.mock.calls.map(([url]) => url)).not.toContain(
@@ -220,24 +225,27 @@ it.each(['unmount', 'account change'])(
         },
       },
     })
-    vi.spyOn(api, 'post').mockResolvedValue({
-      data: {
-        success: true,
-        data: {
-          scope: 'account.delete',
-          method: 'password',
-          proof_token: 'delete-proof',
-          expires_at: Math.floor(Date.now() / 1000) + 60,
-        },
-      },
-    })
     const response = { data: { success: true, data: {} } }
     let resolveDeletion!: (result: typeof response) => void
-    const remove = vi.spyOn(api, 'delete').mockReturnValue(
+    const remove = vi.fn().mockReturnValue(
       new Promise<typeof response>((resolve) => {
         resolveDeletion = resolve
       })
     )
+    vi.spyOn(api, 'post').mockImplementation(async (url, _body, config) => {
+      if (url === '/api/user/self/close') return remove(config)
+      return {
+        data: {
+          success: true,
+          data: {
+            scope: 'account.delete',
+            method: 'password',
+            proof_token: 'delete-proof',
+            expires_at: Math.floor(Date.now() / 1000) + 60,
+          },
+        },
+      }
+    })
     const user = userEvent.setup()
     const view = render(
       <DeleteAccountDialog open username='user' onOpenChange={vi.fn()} />
@@ -263,7 +271,7 @@ it.each(['unmount', 'account change'])(
       )
       expect(screen.getByRole('textbox')).toHaveValue('')
     }
-    expect(remove.mock.calls[0][1]?.signal?.aborted).toBe(true)
+    expect(remove.mock.calls[0][0]?.signal?.aborted).toBe(true)
     await act(async () => resolveDeletion(response))
     expect(remove).toHaveBeenCalledOnce()
     expect(navigate).not.toHaveBeenCalled()
@@ -458,10 +466,14 @@ it('allows a common new password after verifying the current password once', asy
   render(
     <ChangePasswordDialog open username='user' onOpenChange={onOpenChange} />
   )
-  expect(screen.getByText('Use 8–128 characters.')).toBeVisible()
+  expect(screen.getByLabelText('New Password')).toHaveAccessibleDescription(
+    expect.stringContaining('8–128 characters')
+  )
   await user.type(screen.getByLabelText('Current Password'), 'current-password')
   await user.type(screen.getByLabelText('New Password'), 'password123')
   await user.type(screen.getByLabelText('Confirm New Password'), 'password123')
+  expect(screen.getByText('Easy to guess')).toBeVisible()
+  expect(screen.getByRole('status')).toHaveTextContent('Passwords match')
   await user.click(screen.getByRole('button', { name: 'Change Password' }))
   await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false))
   expect(get).toHaveBeenCalledWith(
@@ -488,6 +500,31 @@ it('allows a common new password after verifying the current password once', asy
       singleUseAuthorization: true,
     })
   )
+})
+
+it('shows a password confirmation mismatch once after a failed submit', async () => {
+  const put = vi.spyOn(api, 'put')
+  const user = userEvent.setup()
+  render(<ChangePasswordDialog open username='user' onOpenChange={vi.fn()} />)
+  await user.type(screen.getByLabelText('Current Password'), 'current-password')
+  await user.type(screen.getByLabelText('New Password'), 'account-password!42')
+  await user.type(
+    screen.getByLabelText('Confirm New Password'),
+    'account-password!43'
+  )
+  expect(screen.getAllByText('Passwords do not match')).toHaveLength(1)
+
+  await user.click(screen.getByRole('button', { name: 'Change Password' }))
+
+  const confirmation = screen.getByLabelText('Confirm New Password')
+  await waitFor(() =>
+    expect(confirmation).toHaveAttribute('aria-invalid', 'true')
+  )
+  expect(screen.getAllByText('Passwords do not match')).toHaveLength(1)
+  expect(confirmation).toHaveAccessibleDescription(
+    /^\s*Passwords do not match\s*$/
+  )
+  expect(put).not.toHaveBeenCalled()
 })
 
 it.each(['button', 'escape'])(

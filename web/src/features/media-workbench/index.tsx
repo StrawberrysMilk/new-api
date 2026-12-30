@@ -23,8 +23,9 @@ import { useTranslation } from 'react-i18next'
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
 import { api } from '@/lib/api'
-import { useMediaWorkbenchConfig } from './use-config'
 import { requireServerSuccess } from '@/lib/server-error-message'
+
+import { useMediaWorkbenchConfig } from './use-config'
 
 export function MediaWorkbench(props: { state?: string; challenge?: string }) {
   const { t } = useTranslation()

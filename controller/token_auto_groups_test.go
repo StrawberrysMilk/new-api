@@ -71,6 +71,31 @@ func newTokenAutoGroupsAuthenticatedContext(t *testing.T, method string, target 
 	return ctx, recorder
 }
 
+func TestBatchGroupUpdatesOnlyMatchingOwnedKeys(t *testing.T) {
+	for family, marker := range map[string]string{
+		"gpt": "-GPT", "claude": "-Claude", "domestic": "-国模", "gemini": "-Gemini", "grok": "-Grok",
+	} {
+		t.Run(family, func(t *testing.T) {
+			db := setupTokenControllerTestDB(t)
+			first := seedToken(t, db, 101, "one"+marker, "first")
+			second := seedToken(t, db, 101, "two"+marker+"-extra", "second")
+			other := seedToken(t, db, 101, "unrelated", "other")
+			foreign := seedToken(t, db, 102, "one"+marker, "foreign")
+			body := gin.H{"family": family, "group": "vip"}
+			ctx, recorder := newAuthenticatedContext(t, http.MethodPut, "/api/token/batch/group", body, 101)
+			UpdateTokenGroupBatch(ctx)
+			response := decodeAPIResponse(t, recorder)
+			require.True(t, response.Success, response.Message)
+			assert.JSONEq(t, "2", string(response.Data))
+			for id, group := range map[int]string{first.Id: "vip", second.Id: "vip", other.Id: "default", foreign.Id: "default"} {
+				var saved model.Token
+				require.NoError(t, db.First(&saved, id).Error)
+				assert.Equal(t, group, saved.Group, saved.Name)
+			}
+		})
+	}
+}
+
 func TestAddTokenEmptyAutoGroupsInheritGlobalAuto(t *testing.T) {
 	tests := []struct {
 		name         string

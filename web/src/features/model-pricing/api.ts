@@ -58,6 +58,9 @@ export type ModelPricingPluginVariant = {
   configured: string
   effective: string
   compatible: boolean
+  // The plugin also relays the model: a model-level price prices its tasks
+  // only per call or with u().
+  relay?: boolean
   stale?: boolean
 }
 
@@ -157,7 +160,7 @@ export async function invalidateModelPricing(client: QueryClient) {
 
 export async function saveModelPricing(changes: ModelPricingChange[]) {
   if (!changes.length) return
-  const res = await api.patch('/api/option/model_pricing', { changes })
+  const res = await api.post('/api/option/model_pricing', { changes })
   if (!res.data.success) {
     throw createServerError(res.data, t('Failed to save model pricing'))
   }

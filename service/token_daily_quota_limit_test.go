@@ -3,6 +3,7 @@ package service
 import (
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,6 +20,28 @@ import (
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
+
+func TestDailyQuotaSurvivesDatabaseReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "quota.db")
+	previous := model.DB
+	t.Cleanup(func() { model.DB = previous })
+	open := func() func() {
+		db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+		require.NoError(t, err)
+		model.DB = db
+		conn, err := db.DB()
+		require.NoError(t, err)
+		return func() { require.NoError(t, conn.Close()) }
+	}
+	closeDB := open()
+	require.NoError(t, model.DB.AutoMigrate(&model.TokenDailyQuota{}))
+	require.NoError(t, model.ReserveTokenDailyQuota(101, "20261230", 100, 100))
+	closeDB()
+	closeDB = open()
+	defer closeDB()
+	require.ErrorIs(t, model.ReserveTokenDailyQuota(101, "20261230", 100, 0), model.ErrTokenDailyQuotaLimit)
+	require.NoError(t, model.ReserveTokenDailyQuota(101, "20261231", 100, 100))
+}
 
 func TestDailyQuotaDatabaseMatrix(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
@@ -142,6 +165,25 @@ func TestDailyQuotaSettlementKeepsFullCharge(t *testing.T) {
 	require.NoError(t, model.DB.Where("token_id = ?", 950).First(&day).Error)
 	assert.Equal(t, 130, day.Quota)
 	require.ErrorIs(t, reserveTokenDailyQuota(info, 1), model.ErrTokenDailyQuotaLimit)
+}
+
+func TestDailyQuotaOverrunRecordsActualUsage(t *testing.T) {
+	setupTokenSettlementDB(t)
+	const id = 953
+	require.NoError(t, model.DB.AutoMigrate(&model.TokenDailyQuota{}))
+	t.Cleanup(func() { model.DB.Where("token_id = ?", id).Delete(&model.TokenDailyQuota{}) })
+	seedUser(t, id, 1000)
+	seedToken(t, id, id, "daily-usage", 1000)
+	seedChannel(t, id)
+	info := &relaycommon.RelayInfo{UserId: id, TokenId: id, TokenKey: "daily-usage", TokenDailyQuotaLimit: 100,
+		IsStream: true, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: id}}
+	ctx := newBillingTestContext(t)
+	require.Nil(t, PreConsumeBilling(ctx, 60, info))
+	charged, admin := settleUsageQuota(ctx, info, nil, 130, true)
+	assert.Equal(t, 130, charged)
+	assert.Empty(t, admin)
+	assert.Equal(t, 870, getUserQuota(t, id))
+	assert.Equal(t, 130, getTokenUsedQuota(t, id))
 }
 
 func TestDailyQuotaFailedReservationPreservesBalances(t *testing.T) {

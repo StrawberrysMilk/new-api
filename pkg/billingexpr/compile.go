@@ -3,6 +3,7 @@ package billingexpr
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 
@@ -101,7 +102,7 @@ func usesRequestProbe(node ast.Node) bool {
 			return false
 		}
 		switch identifier.Value {
-		case "param", "header", "hour", "minute", "weekday", "month", "day":
+		case "param", "header", "hour", "minute", "weekday", "month", "day", "holiday":
 			return true
 		default:
 			return false
@@ -151,6 +152,7 @@ var compileEnvPrototypeV1 = map[string]any{
 	"weekday":     func(string) int { return 0 },
 	"month":       func(string) int { return 0 },
 	"day":         func(string) int { return 0 },
+	"holiday":     func(string) bool { return false },
 	"max":         math.Max,
 	"min":         math.Min,
 	"abs":         math.Abs,
@@ -199,6 +201,24 @@ func compileEntryFromCacheByHash(exprStr, hash string) (*cachedEntry, error) {
 	tree, err := parser.Parse(body)
 	if err != nil {
 		return nil, fmt.Errorf("expr compile error: %w", err)
+	}
+	// A misspelled calendar must fail validation even in an inactive branch.
+	if ast.Find(tree.Node, func(node ast.Node) bool {
+		call, ok := node.(*ast.CallNode)
+		if !ok {
+			return false
+		}
+		name, ok := call.Callee.(*ast.IdentifierNode)
+		if !ok || name.Value != "holiday" {
+			return false
+		}
+		if len(call.Arguments) != 1 {
+			return true
+		}
+		region, ok := call.Arguments[0].(*ast.StringNode)
+		return !ok || region.Value != "CN"
+	}) != nil {
+		return nil, fmt.Errorf(`holiday requires the literal region "CN"`)
 	}
 	fixedPricing := ast.Find(tree.Node, func(node ast.Node) bool {
 		identifier, ok := node.(*ast.IdentifierNode)
@@ -319,6 +339,18 @@ func UsedVarsByHash(exprStr, hash string) map[string]bool {
 		return entry.usedVars
 	}
 	return nil
+}
+
+// chatQuantityVars are the quantities a chat request fills: the token counts of
+// its response and the image count it asks for. Task usage billing has none of
+// them, so there the token counts would read 0 and image_count 1.
+var chatQuantityVars = []string{"p", "c", "len", "cr", "cc", "cc1h", "cc12h", "img", "img_cr", "img_o", "ai", "ao", "image_count"}
+
+// UsesChatQuantities reports whether an expression reads a chat request
+// quantity, including in branches the current request would not evaluate.
+func UsesChatQuantities(exprStr string) bool {
+	usedVars := UsedVars(exprStr)
+	return slices.ContainsFunc(chatQuantityVars, func(name string) bool { return usedVars[name] })
 }
 
 // UsedUsageKeys returns literal keys referenced by u("...") calls. Calls with

@@ -177,11 +177,32 @@ OpenAI 已于 2026-05-12 下线 DALL·E 2/3；其校验、默认值和倍率保�
 | `weekday` | `weekday(tz) → int` | Day of week (0=Sunday, 6=Saturday) |
 | `month` | `month(tz) → int` | Month (1-12) |
 | `day` | `day(tz) → int` | Day of month (1-31) |
+| `holiday` | `holiday("CN") → bool` | Published days off in mainland China, evaluated in Beijing time |
 | `max` | `max(a, b) → float64` | Math max |
 | `min` | `min(a, b) → float64` | Math min |
 | `abs` | `abs(x) → float64` | Absolute value |
 | `ceil` | `ceil(x) → float64` | Ceiling |
 | `floor` | `floor(x) → float64` | Floor |
+
+### Chinese holidays
+
+`holiday("CN")` accepts only the literal `"CN"`. It matches the full days off
+in the State Council holiday schedule, including adjusted days off. It returns
+false on ordinary weekends and makeup workdays. DeepSeek bills every weekend
+at the off-peak rate, so its peak condition also requires Monday through Friday.
+The clock and calendar use the same instant within each evaluation.
+
+Go embeds [holiday-cn.json](holiday-cn.json) and the browser imports it directly.
+The snapshot covers published schedules from 2026 onward. Outside the included
+years, `holiday("CN")` returns false and the server logs a warning once per
+process. The remaining weekday and time rules still apply.
+
+To update the calendar manually, choose a [holiday-cn release](https://github.com/NateScarlet/holiday-cn/releases)
+and run `python3 .github/scripts/update-holiday-cn.py YYYY.MM.DD` from the
+repository root, replacing `YYYY.MM.DD` with the release tag. The script only
+updates `pkg/billingexpr/holiday-cn.json` locally. Check the diff against the
+State Council notices listed in each source file's `papers` field, then
+rebuild and deploy to use the new dates.
 
 ### Expression Examples
 
@@ -258,7 +279,7 @@ At compile time, the engine instruments ternary factors with this exact shape:
 <request-probe condition> ? <numeric literal> : 1
 ```
 
-The condition must reference at least one request probe (`param`, `header`, `hour`, `minute`, `weekday`, `month`, or `day`). Both branches must be numeric literals and the fallback must equal `1`. Other conditionals, including `(condition ? 2 : 1.5)`, are evaluated normally but are not traced. Integer-only factors use an integer-preserving trace callback, so instrumentation does not change expressions that require an integer operand (for example, `%`). The internal trace callback names are reserved and cannot be used in stored expressions.
+The condition must reference at least one request probe (`param`, `header`, `hour`, `minute`, `weekday`, `month`, `day`, or `holiday`). Both branches must be numeric literals and the fallback must equal `1`. Other conditionals, including `(condition ? 2 : 1.5)`, are evaluated normally but are not traced. Integer-only factors use an integer-preserving trace callback, so instrumentation does not change expressions that require an integer operand (for example, `%`). The internal trace callback names are reserved and cannot be used in stored expressions.
 
 The compiled cache stores the canonical condition and multiplier for every instrumented node. Each run starts with the full detected rule list marked as unmatched; callbacks mark rules that actually evaluate true. Rules skipped by normal expression short-circuiting remain unmatched. This keeps the expression's numeric result unchanged and avoids reparsing it on each request.
 
@@ -300,6 +321,23 @@ billing mode. The flat override map is a separate option and never contributes
 composite keys to model names or model-price synchronization exports. Existing
 prices are not rewritten. The billing snapshot freezes the selected expression;
 completion uses that snapshot even if provider pricing later changes.
+
+Chat request quantities never price a task: the token variables (`p`, `c`,
+`len`, cache, image and audio token counts) would read 0, and bare
+`image_count` would read 1 whatever the task makes. Task image counts come only
+from `u("image_count")`. Submission rejects an override or model-level
+expression that reads a chat request quantity with 400 `model_price_error`,
+override saves reject them, and no expression may mix them with `u()`. A
+model-level expression reading them stays saveable as the model's chat price;
+its plugins show as unconfigured.
+
+A plugin can also relay a model: one of its relay routes other than the model
+list and balance routes accepts the client model. The model-level price is then
+that model's chat price too. Without the plugin's own override, its tasks use
+it only when it is a per-call price or an expression that reads `u()`; a token
+ratio alone or an expression without `u()` leaves the plugin unconfigured, and
+submission rejects its tasks with 400 `model_price_error`. A model the plugin
+does not relay keeps the legacy per-call charge derived from a token ratio.
 
 A model-level expression save smoke-tests each candidate's selected schema,
 skipping candidates with their own override in the same complete draft.
@@ -358,7 +396,9 @@ declared value list. The schema description is display-only metadata and never
 affects evaluation. `token` is the host unit for upstream billing tokens (for
 example doubao `usage.completion_tokens`). `credit` is the host unit for vendor
 resource-pack units (for example kling `final_unit_deduction`). Both share the
-int32 quota bound, not the 3600-second / 128-count limits.
+int32 quota bound. Counts are capped at 128. Seconds default to a limit of
+3600 per field. A numeric `second` field can declare `maxSeconds` to price
+long recordings, up to 5,529,600 seconds across all tracks.
 
 Task usage billing has a deliberately different conversion rule from token
 billing:
@@ -411,7 +451,7 @@ range tiers are not part of the current canonical shape. Request rules after
 Before saving, the host compiles every expression, rejects literal `u()` keys
 that the selected task plugin did not declare, and smoke-tests usage vectors.
 Every numeric field is exercised at 0, 1, and its host-owned unit ceiling
-(`second` 3600, `count` 128, `token`/`credit` int32 max). Enum values are exercised as a
+(`second` the field's `maxSeconds` or 3600, `count` 128, `token`/`credit` int32 max). Enum values are exercised as a
 Cartesian product. Smoke vectors are capped at
 64, reducing oversized enum dimensions to their first and last values. Every
 evaluated result must be finite and non-negative.

@@ -27,23 +27,24 @@ func ReserveTokenDailyQuota(tokenID int, day string, limit, amount int) error {
 	if amount < 0 || amount > limit {
 		return ErrTokenDailyQuotaLimit
 	}
+	// Admission checks must not open a separate write transaction before settlement.
+	if amount == 0 {
+		var exhausted int64
+		err := DB.Model(&TokenDailyQuota{}).Where("token_id = ? AND day = ? AND quota >= ?", tokenID, day, limit).Count(&exhausted).Error
+		if err != nil {
+			return err
+		}
+		if exhausted > 0 {
+			return ErrTokenDailyQuotaLimit
+		}
+		return nil
+	}
 	return DB.Transaction(func(tx *gorm.DB) error {
 		row := TokenDailyQuota{TokenID: tokenID, Day: day}
 		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
 			return err
 		}
 		query := tx.Model(&TokenDailyQuota{}).Where("token_id = ? AND day = ? AND quota < ? AND quota <= ?", tokenID, day, limit, limit-amount)
-		if amount == 0 {
-			// MySQL reports zero changed rows for a no-op UPDATE.
-			var count int64
-			if err := query.Count(&count).Error; err != nil {
-				return err
-			}
-			if count == 0 {
-				return ErrTokenDailyQuotaLimit
-			}
-			return nil
-		}
 		result := query.UpdateColumn("quota", gorm.Expr("quota + ?", amount))
 		if result.Error != nil {
 			return result.Error
@@ -58,10 +59,14 @@ func ReserveTokenDailyQuota(tokenID int, day string, limit, amount int) error {
 // AdjustTokenDailyQuota records actual costs even when they exceed an estimate.
 // Rejecting settlement must never turn already delivered usage into free usage.
 func AdjustTokenDailyQuota(tokenID int, day string, delta int) error {
+	return adjustTokenDailyQuota(DB, tokenID, day, delta)
+}
+
+func adjustTokenDailyQuota(tx *gorm.DB, tokenID int, day string, delta int) error {
 	if tokenID <= 0 || day == "" || delta == 0 {
 		return nil
 	}
-	query := DB.Model(&TokenDailyQuota{}).Where("token_id = ? AND day = ?", tokenID, day)
+	query := tx.Model(&TokenDailyQuota{}).Where("token_id = ? AND day = ?", tokenID, day)
 	if delta < 0 {
 		return query.UpdateColumn("quota", gorm.Expr("CASE WHEN quota >= ? THEN quota + ? ELSE 0 END", -delta, delta)).Error
 	}
@@ -70,7 +75,7 @@ func AdjustTokenDailyQuota(tokenID int, day string, delta int) error {
 	}
 	// Legacy callers can settle without a reservation. Never discard their
 	// already delivered consumption merely because the daily limit was reached.
-	if err := DB.Clauses(clause.OnConflict{DoNothing: true}).Create(&TokenDailyQuota{TokenID: tokenID, Day: day}).Error; err != nil {
+	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&TokenDailyQuota{TokenID: tokenID, Day: day}).Error; err != nil {
 		return err
 	}
 	result := query.Where("quota <= ?", common.MaxWalletQuota-delta).UpdateColumn("quota", gorm.Expr("quota + ?", delta))

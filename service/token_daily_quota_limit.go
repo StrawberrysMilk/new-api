@@ -17,9 +17,9 @@ type tokenDailyQuotaLimitError struct{ message string }
 func (e *tokenDailyQuotaLimitError) Error() string { return e.message }
 func (e *tokenDailyQuotaLimitError) Unwrap() error { return model.ErrTokenDailyQuotaLimit }
 
-func reserveTokenDailyQuota(info *relaycommon.RelayInfo, amount int) error {
-	if info == nil || info.IsPlayground || info.TokenDailyQuotaLimit <= 0 {
-		return nil
+func tokenDailyQuotaDay(info *relaycommon.RelayInfo) string {
+	if info.IsPlayground || info.TokenDailyQuotaLimit <= 0 {
+		return ""
 	}
 	if info.TokenDailyQuotaDay == "" {
 		day := info.StartTime
@@ -28,7 +28,14 @@ func reserveTokenDailyQuota(info *relaycommon.RelayInfo, amount int) error {
 		}
 		info.TokenDailyQuotaDay = day.In(time.Local).Format("20060102")
 	}
-	err := model.ReserveTokenDailyQuota(info.TokenId, info.TokenDailyQuotaDay, info.TokenDailyQuotaLimit, amount)
+	return info.TokenDailyQuotaDay
+}
+
+func reserveTokenDailyQuota(info *relaycommon.RelayInfo, amount int) error {
+	if info == nil || info.IsPlayground || info.TokenDailyQuotaLimit <= 0 {
+		return nil
+	}
+	err := model.ReserveTokenDailyQuota(info.TokenId, tokenDailyQuotaDay(info), info.TokenDailyQuotaLimit, amount)
 	if errors.Is(err, model.ErrTokenDailyQuotaLimit) {
 		return dailyQuotaLimitError(info)
 	}
@@ -43,14 +50,7 @@ func adjustTokenDailyQuota(info *relaycommon.RelayInfo, delta int) error {
 	if info == nil || info.IsPlayground || info.TokenDailyQuotaLimit <= 0 {
 		return nil
 	}
-	if info.TokenDailyQuotaDay == "" {
-		day := info.StartTime
-		if day.IsZero() {
-			day = time.Now()
-		}
-		info.TokenDailyQuotaDay = day.In(time.Local).Format("20060102")
-	}
-	return model.AdjustTokenDailyQuota(info.TokenId, info.TokenDailyQuotaDay, delta)
+	return model.AdjustTokenDailyQuota(info.TokenId, tokenDailyQuotaDay(info), delta)
 }
 
 func emitDailyQuotaLimitStreamError(c *gin.Context, err error) {
